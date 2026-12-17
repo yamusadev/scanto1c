@@ -30,6 +30,10 @@ if app_password:
                 st.error("Неверный пароль")
         st.stop()
 
+# Инициализируем счётчик для сброса загрузчика файлов
+if "uploader_key" not in st.session_state:
+    st.session_state["uploader_key"] = 0
+
 # --- 2. Основной интерфейс сервиса ---
 st.title("Распознавание документов в XML (формат ФНС 5.03)")
 
@@ -59,31 +63,52 @@ uploaded_files = st.file_uploader(
     "Перетащите один PDF (в т.ч. многостраничный) или несколько фото одного документа (JPG, PNG)",
     type=["pdf", "jpg", "jpeg", "png"],
     accept_multiple_files=True,
+    key=f"uploader_{st.session_state['uploader_key']}",
 )
 
-if uploaded_files:
+# Кнопки управления рядом
+btn_col1, btn_col2, _ = st.columns([2, 2, 6])
+with btn_col1:
+    recognize_clicked = st.button(
+        "Распознать документ",
+        type="primary",
+        disabled=not uploaded_files,
+        use_container_width=True,
+    )
+with btn_col2:
+    clear_clicked = st.button(
+        "Очистить",
+        disabled=(not uploaded_files and "doc" not in st.session_state),
+        use_container_width=True,
+    )
+
+if clear_clicked:
+    st.session_state.pop("doc", None)
+    st.session_state["uploader_key"] += 1
+    st.rerun()
+
+if recognize_clicked and uploaded_files:
     if not os.environ.get("GEMINI_API_KEY"):
         st.warning("Введите GEMINI_API_KEY в левой панели.")
         st.stop()
 
-    if st.button("Распознать документ", type="primary"):
-        with st.spinner(f"Распознаю {len(uploaded_files)} файл(ов) через Gemini..."):
-            temp_paths = []
-            try:
-                for uf in uploaded_files:
-                    suffix = os.path.splitext(uf.name)[1]
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                        tmp.write(uf.read())
-                        temp_paths.append(tmp.name)
+    with st.spinner(f"Распознаю {len(uploaded_files)} файл(ов) через Gemini..."):
+        temp_paths = []
+        try:
+            for uf in uploaded_files:
+                suffix = os.path.splitext(uf.name)[1]
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                    tmp.write(uf.read())
+                    temp_paths.append(tmp.name)
 
-                doc = recognize_documents(temp_paths)
-                st.session_state["doc"] = doc
-            except Exception as e:
-                st.error(f"Ошибка при распознавании: {e}")
-            finally:
-                for p in temp_paths:
-                    if os.path.exists(p):
-                        os.remove(p)
+            doc = recognize_documents(temp_paths)
+            st.session_state["doc"] = doc
+        except Exception as e:
+            st.error(f"Ошибка при распознавании: {e}")
+        finally:
+            for p in temp_paths:
+                if os.path.exists(p):
+                    os.remove(p)
 
 # Отображение и редактирование результата
 if "doc" in st.session_state:
