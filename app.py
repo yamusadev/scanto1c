@@ -1,6 +1,11 @@
+import email
+import imaplib
+import io
 import os
 import tempfile
+import zipfile
 from decimal import Decimal
+from email.header import decode_header
 
 import pandas as pd
 import streamlit as st
@@ -9,15 +14,116 @@ from main import DocumentItem, PrimaryDocument, build_upd_xml, recognize_documen
 
 st.set_page_config(page_title="Скан → XML для 1С", layout="wide")
 
-# --- 1. Проверка пароля для входа ---
-app_password = None
-try:
-    app_password = st.secrets.get("APP_PASSWORD")
-except Exception:
-    pass
-if not app_password:
-    app_password = os.environ.get("APP_PASSWORD")
 
+# --- Вспомогательные функции ---
+def get_secret(key: str, default: str = "") -> str:
+    try:
+        val = st.secrets.get(key)
+        if val is not None:
+            return str(val)
+    except Exception:
+        pass
+    return os.environ.get(key, default)
+
+
+def decode_mime_str(value: str) -> str:
+    if not value:
+        return ""
+    parts = decode_header(value)
+    result = []
+    for text, enc in parts:
+        if isinstance(text, bytes):
+            result.append(text.decode(enc or "utf-8", errors="replace"))
+        else:
+            result.append(str(text))
+    return "".join(result)
+
+
+ALLOWED_EXTS = (".pdf", ".jpg", ".jpeg", ".png")
+
+
+def fetch_mail_attachments(user: str, password: str, folder: str = "INBOX", limit: int = 15, only_unseen: bool = False):
+    """Загружает последние письма с подходящими вложениями из Mail.ru по IMAP."""
+    messages = []
+    mail = imaplib.IMAP4_SSL("imap.mail.ru", 993)
+    try:
+        mail.login(user, password)
+        status, _ = mail.select(folder, readonly=True)
+        if status != "OK":
+            raise RuntimeError(f"Не удалось открыть папку {folder}")
+
+        criteria = "UNSEEN" if only_unseen else "ALL"
+        status, data = mail.search(None, criteria)
+        if status != "OK" or not data or not data[0]:
+            return []
+
+        msg_ids = data[0].split()[-limit:]
+        msg_ids.reverse()  # сначала свежие
+
+        for msg_id in msg_ids:
+            status, msg_data = mail.fetch(msg_id, "(RFC822)")
+            if status != "OK" or not msg_data:
+                continue
+
+            raw_email = msg_data[0][1]
+            msg = email.message_from_bytes(raw_email)
+
+            attachments = []
+            for part in msg.walk():
+                if part.get_content_maintype() == "multipart":
+                    continue
+                filename = part.get_filename()
+                if not filename:
+                    continue
+                filename = decode_mime_str(filename).strip()
+                if not filename.lower().endswith(ALLOWED_EXTS):
+                    continue
+                payload = part.get_payload(decode=True)
+                if payload:
+                    attachments.append({"filename": filename, "bytes": payload})
+
+            if attachments:
+                messages.append(
+                    {
+                        "id": msg_id.decode(),
+                        "subject": decode_mime_str(msg.get("Subject", "(без темы)")),
+                        "from": decode_mime_str(msg.get("From", "")),
+                        "date": decode_mime_str(msg.get("Date", "")),
+                        "attachments": attachments,
+                    }
+                )
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
+
+    return messages
+
+
+def process_bytes_list_to_xml_bytes(file_items: list[tuple[str, bytes]]) -> tuple[str, bytes]:
+    """Распознаёт список файлов как один документ и сразу возвращает (имя_xml, байты_xml)."""
+    temp_paths = []
+    try:
+        for fname, fbytes in file_items:
+            suffix = os.path.splitext(fname)[1] or ".pdf"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(fbytes)
+                temp_paths.append(tmp.name)
+
+        doc = recognize_documents(temp_paths)
+        xml_path = build_upd_xml(doc, output_dir=tempfile.gettempdir())
+        with open(xml_path, "rb") as f:
+            xml_bytes = f.read()
+        return os.path.basename(xml_path), xml_bytes
+    finally:
+        for p in temp_paths:
+            if os.path.exists(p):
+                os.remove(p)
+
+
+# --- 1. Проверка пароля для входа ---
+app_password = get_secret("APP_PASSWORD")
 if app_password:
     if not st.session_state.get("authenticated", False):
         st.title("Вход в сервис")
@@ -30,25 +136,15 @@ if app_password:
                 st.error("Неверный пароль")
         st.stop()
 
-# Инициализируем счётчик для сброса загрузчика файлов
 if "uploader_key" not in st.session_state:
     st.session_state["uploader_key"] = 0
 
-# --- 2. Основной интерфейс сервиса ---
+# --- 2. Основной интерфейс ---
 st.title("Распознавание документов в XML (формат ФНС 5.03)")
-
-# Подхватываем API-ключ из Secrets (в облаке) или из переменных окружения (локально)
-default_key = ""
-try:
-    default_key = st.secrets.get("GEMINI_API_KEY", "")
-except Exception:
-    pass
-if not default_key:
-    default_key = os.environ.get("GEMINI_API_KEY", "")
 
 api_key = st.sidebar.text_input(
     "GEMINI_API_KEY",
-    value=default_key,
+    value=get_secret("GEMINI_API_KEY"),
     type="password",
     help="Ключ из Google AI Studio",
 )
@@ -59,138 +155,253 @@ if app_password and st.sidebar.button("Выйти"):
     st.session_state["authenticated"] = False
     st.rerun()
 
-uploaded_files = st.file_uploader(
-    "Перетащите один PDF (в т.ч. многостраничный) или несколько фото одного документа (JPG, PNG)",
-    type=["pdf", "jpg", "jpeg", "png"],
-    accept_multiple_files=True,
-    key=f"uploader_{st.session_state['uploader_key']}",
-)
+tab_manual, tab_mail = st.tabs(["Загрузить вручную", "Из почты Mail.ru"])
 
-# Кнопки управления рядом
-btn_col1, btn_col2, _ = st.columns([2, 2, 6])
-with btn_col1:
-    recognize_clicked = st.button(
-        "Распознать документ",
-        type="primary",
-        disabled=not uploaded_files,
-        use_container_width=True,
-    )
-with btn_col2:
-    clear_clicked = st.button(
-        "Очистить",
-        disabled=(not uploaded_files and "doc" not in st.session_state),
-        use_container_width=True,
+# ==============================================================================
+# ВКЛАДКА 1: РУЧНАЯ ЗАГРУЗКА
+# ==============================================================================
+with tab_manual:
+    uploaded_files = st.file_uploader(
+        "Перетащите один PDF (в т.ч. многостраничный) или несколько фото одного документа (JPG, PNG)",
+        type=["pdf", "jpg", "jpeg", "png"],
+        accept_multiple_files=True,
+        key=f"uploader_{st.session_state['uploader_key']}",
     )
 
-if clear_clicked:
-    st.session_state.pop("doc", None)
-    st.session_state["uploader_key"] += 1
-    st.rerun()
-
-if recognize_clicked and uploaded_files:
-    if not os.environ.get("GEMINI_API_KEY"):
-        st.warning("Введите GEMINI_API_KEY в левой панели.")
-        st.stop()
-
-    with st.spinner(f"Распознаю {len(uploaded_files)} файл(ов) через Gemini..."):
-        temp_paths = []
-        try:
-            for uf in uploaded_files:
-                suffix = os.path.splitext(uf.name)[1]
-                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                    tmp.write(uf.read())
-                    temp_paths.append(tmp.name)
-
-            doc = recognize_documents(temp_paths)
-            st.session_state["doc"] = doc
-        except Exception as e:
-            st.error(f"Ошибка при распознавании: {e}")
-        finally:
-            for p in temp_paths:
-                if os.path.exists(p):
-                    os.remove(p)
-
-# Отображение и редактирование результата
-if "doc" in st.session_state:
-    doc: PrimaryDocument = st.session_state["doc"]
-
-    if doc.math_warnings:
-        st.error("Обнаружены расхождения в математике — проверьте выделенные позиции:")
-        for w in doc.math_warnings:
-            st.write(f"- {w}")
-    else:
-        st.success("Математика сошлась без ошибок.")
-
-    st.subheader("Реквизиты документа")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        doc.function = st.selectbox(
-            "Функция", ["СЧФДОП", "ДОП", "СЧФ"], index=["СЧФДОП", "ДОП", "СЧФ"].index(doc.function)
+    btn_col1, btn_col2, _ = st.columns([2, 2, 6])
+    with btn_col1:
+        recognize_clicked = st.button(
+            "Распознать документ",
+            type="primary",
+            disabled=not uploaded_files,
+            use_container_width=True,
         )
-    with col2:
-        doc.doc_number = st.text_input("Номер документа", doc.doc_number)
-    with col3:
-        doc.doc_date = st.text_input("Дата документа (DD.MM.YYYY)", doc.doc_date)
+    with btn_col2:
+        clear_clicked = st.button(
+            "Очистить",
+            disabled=(not uploaded_files and "doc" not in st.session_state),
+            use_container_width=True,
+        )
 
-    c_seller, c_buyer = st.columns(2)
-    with c_seller:
-        st.markdown("**Продавец**")
-        doc.seller.name = st.text_input("Наименование продавца", doc.seller.name)
-        doc.seller.inn = st.text_input("ИНН продавца", doc.seller.inn)
-        doc.seller.kpp = st.text_input("КПП продавца", doc.seller.kpp or "")
-    with c_buyer:
-        st.markdown("**Покупатель**")
-        doc.buyer.name = st.text_input("Наименование покупателя", doc.buyer.name)
-        doc.buyer.inn = st.text_input("ИНН покупателя", doc.buyer.inn)
-        doc.buyer.kpp = st.text_input("КПП покупателя", doc.buyer.kpp or "")
+    if clear_clicked:
+        st.session_state.pop("doc", None)
+        st.session_state["uploader_key"] += 1
+        st.rerun()
 
-    st.subheader("Табличная часть (можно редактировать ячейки)")
-    items_data = [
-        {
-            "№": item.row_number,
-            "Наименование": item.name,
-            "Ед. изм.": item.unit_name,
-            "ОКЕИ": item.okei_code,
-            "Кол-во": float(item.quantity),
-            "Цена": float(item.price),
-            "Сумма без НДС": float(item.amount_without_vat),
-            "Ставка НДС": item.vat_rate,
-            "НДС": float(item.vat_amount),
-            "Сумма с НДС": float(item.amount_with_vat),
-        }
-        for item in doc.items
-    ]
-    edited_df = st.data_editor(pd.DataFrame(items_data), num_rows="dynamic", use_container_width=True)
+    if recognize_clicked and uploaded_files:
+        if not os.environ.get("GEMINI_API_KEY"):
+            st.warning("Введите GEMINI_API_KEY в левой панели.")
+            st.stop()
 
-    if st.button("Сформировать XML"):
-        new_items = []
-        for idx, row in edited_df.iterrows():
-            new_items.append(
-                DocumentItem(
-                    row_number=int(row["№"]),
-                    name=str(row["Наименование"]),
-                    unit_name=str(row["Ед. изм."]),
-                    okei_code=str(row["ОКЕИ"]),
-                    quantity=Decimal(str(row["Кол-во"])),
-                    price=Decimal(str(row["Цена"])),
-                    amount_without_vat=Decimal(str(row["Сумма без НДС"])),
-                    vat_rate=str(row["Ставка НДС"]),
-                    vat_amount=Decimal(str(row["НДС"])),
-                    amount_with_vat=Decimal(str(row["Сумма с НДС"])),
-                )
+        with st.spinner(f"Распознаю {len(uploaded_files)} файл(ов) через Gemini..."):
+            temp_paths = []
+            try:
+                for uf in uploaded_files:
+                    suffix = os.path.splitext(uf.name)[1]
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                        tmp.write(uf.read())
+                        temp_paths.append(tmp.name)
+
+                doc = recognize_documents(temp_paths)
+                st.session_state["doc"] = doc
+            except Exception as e:
+                st.error(f"Ошибка при распознавании: {e}")
+            finally:
+                for p in temp_paths:
+                    if os.path.exists(p):
+                        os.remove(p)
+
+    # Отображение и редактирование результата
+    if "doc" in st.session_state:
+        doc: PrimaryDocument = st.session_state["doc"]
+
+        if doc.math_warnings:
+            st.error("Обнаружены расхождения в математике — проверьте выделенные позиции:")
+            for w in doc.math_warnings:
+                st.write(f"- {w}")
+        else:
+            st.success("Математика сошлась без ошибок.")
+
+        st.subheader("Реквизиты документа")
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            doc.function = st.selectbox(
+                "Функция", ["СЧФДОП", "ДОП", "СЧФ"], index=["СЧФДОП", "ДОП", "СЧФ"].index(doc.function)
             )
-        doc.items = new_items
-        doc.total_without_vat = sum((i.amount_without_vat for i in new_items), Decimal("0.00"))
-        doc.total_vat = sum((i.vat_amount for i in new_items), Decimal("0.00"))
-        doc.total_with_vat = sum((i.amount_with_vat for i in new_items), Decimal("0.00"))
+        with col2:
+            doc.doc_number = st.text_input("Номер документа", doc.doc_number)
+        with col3:
+            doc.doc_date = st.text_input("Дата документа (DD.MM.YYYY)", doc.doc_date)
 
-        xml_path = build_upd_xml(doc, output_dir=tempfile.gettempdir())
-        with open(xml_path, "rb") as f:
-            xml_bytes = f.read()
+        c_seller, c_buyer = st.columns(2)
+        with c_seller:
+            st.markdown("**Продавец**")
+            doc.seller.name = st.text_input("Наименование продавца", doc.seller.name)
+            doc.seller.inn = st.text_input("ИНН продавца", doc.seller.inn)
+            doc.seller.kpp = st.text_input("КПП продавца", doc.seller.kpp or "")
+        with c_buyer:
+            st.markdown("**Покупатель**")
+            doc.buyer.name = st.text_input("Наименование покупателя", doc.buyer.name)
+            doc.buyer.inn = st.text_input("ИНН покупателя", doc.buyer.inn)
+            doc.buyer.kpp = st.text_input("КПП покупателя", doc.buyer.kpp or "")
 
-        st.download_button(
-            label="Скачать XML для 1С",
-            data=xml_bytes,
-            file_name=os.path.basename(xml_path),
-            mime="application/xml",
+        st.subheader("Табличная часть (можно редактировать ячейки)")
+        items_data = [
+            {
+                "№": item.row_number,
+                "Наименование": item.name,
+                "Ед. изм.": item.unit_name,
+                "ОКЕИ": item.okei_code,
+                "Кол-во": float(item.quantity),
+                "Цена": float(item.price),
+                "Сумма без НДС": float(item.amount_without_vat),
+                "Ставка НДС": item.vat_rate,
+                "НДС": float(item.vat_amount),
+                "Сумма с НДС": float(item.amount_with_vat),
+            }
+            for item in doc.items
+        ]
+        edited_df = st.data_editor(pd.DataFrame(items_data), num_rows="dynamic", use_container_width=True)
+
+        if st.button("Сформировать XML"):
+            new_items = []
+            for _, row in edited_df.iterrows():
+                new_items.append(
+                    DocumentItem(
+                        row_number=int(row["№"]),
+                        name=str(row["Наименование"]),
+                        unit_name=str(row["Ед. изм."]),
+                        okei_code=str(row["ОКЕИ"]),
+                        quantity=Decimal(str(row["Кол-во"])),
+                        price=Decimal(str(row["Цена"])),
+                        amount_without_vat=Decimal(str(row["Сумма без НДС"])),
+                        vat_rate=str(row["Ставка НДС"]),
+                        vat_amount=Decimal(str(row["НДС"])),
+                        amount_with_vat=Decimal(str(row["Сумма с НДС"])),
+                    )
+                )
+            doc.items = new_items
+            doc.total_without_vat = sum((i.amount_without_vat for i in new_items), Decimal("0.00"))
+            doc.total_vat = sum((i.vat_amount for i in new_items), Decimal("0.00"))
+            doc.total_with_vat = sum((i.amount_with_vat for i in new_items), Decimal("0.00"))
+
+            xml_path = build_upd_xml(doc, output_dir=tempfile.gettempdir())
+            with open(xml_path, "rb") as f:
+                xml_bytes = f.read()
+
+            st.download_button(
+                label="Скачать XML для 1С",
+                data=xml_bytes,
+                file_name=os.path.basename(xml_path),
+                mime="application/xml",
+            )
+
+
+# ==============================================================================
+# ВКЛАДКА 2: ПОЧТА MAIL.RU
+# ==============================================================================
+with tab_mail:
+    mail_user = get_secret("MAIL_USER")
+    mail_pass = get_secret("MAIL_PASS")
+    default_folder = get_secret("MAIL_FOLDER", "INBOX")
+
+    if not mail_user or not mail_pass:
+        st.info(
+            "Чтобы включить почту, добавьте `MAIL_USER` и `MAIL_PASS` (пароль для внешнего приложения Mail.ru) "
+            "в **Settings → Secrets** на Streamlit Cloud."
         )
+    else:
+        c1, c2, c3 = st.columns([2, 2, 2])
+        with c1:
+            folder_name = st.text_input("Папка", value=default_folder)
+        with c2:
+            msg_limit = st.number_input("Сколько последних писем проверить", min_value=1, max_value=50, value=15)
+        with c3:
+            only_unseen = st.checkbox("Только непрочитанные", value=False)
+
+        if st.button("Загрузить письма с вложениями", type="primary"):
+            with st.spinner("Подключаюсь к Mail.ru и ищу вложения..."):
+                try:
+                    msgs = fetch_mail_attachments(mail_user, mail_pass, folder_name, int(msg_limit), only_unseen)
+                    st.session_state["mail_messages"] = msgs
+                    if not msgs:
+                        st.warning("Писем с вложениями (PDF/JPG/PNG) не найдено.")
+                except Exception as e:
+                    st.error(f"Ошибка подключения к Mail.ru: {e}")
+
+        msgs = st.session_state.get("mail_messages", [])
+        if msgs:
+            st.markdown("### Выберите нужные файлы")
+            selected_files: list[tuple[str, bytes]] = []
+
+            for m in msgs:
+                with st.expander(f"**{m['subject']}** — {m['from']} ({m['date']})", expanded=True):
+                    for idx, att in enumerate(m["attachments"]):
+                        key = f"chk_{m['id']}_{idx}"
+                        size_kb = len(att["bytes"]) / 1024
+                        if st.checkbox(f"{att['filename']} ({size_kb:.0f} КБ)", key=key):
+                            selected_files.append((att["filename"], att["bytes"]))
+
+            if selected_files:
+                st.write(f"Выбрано файлов: **{len(selected_files)}**")
+                m_col1, m_col2 = st.columns(2)
+
+                with m_col1:
+                    if st.button("Распознать как 1 документ → XML", type="primary", use_container_width=True):
+                        if not os.environ.get("GEMINI_API_KEY"):
+                            st.warning("Введите GEMINI_API_KEY в левой панели.")
+                            st.stop()
+                        with st.spinner("Распознаю и формирую XML..."):
+                            try:
+                                xml_name, xml_bytes = process_bytes_list_to_xml_bytes(selected_files)
+                                st.session_state["mail_single_xml"] = (xml_name, xml_bytes)
+                            except Exception as e:
+                                st.error(f"Ошибка: {e}")
+
+                with m_col2:
+                    if st.button("Распознать по отдельности → ZIP с XML", use_container_width=True):
+                        if not os.environ.get("GEMINI_API_KEY"):
+                            st.warning("Введите GEMINI_API_KEY в левой панели.")
+                            st.stop()
+                        zip_buffer = io.BytesIO()
+                        progress = st.progress(0)
+                        errors = []
+                        success_count = 0
+
+                        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                            for i, (fname, fbytes) in enumerate(selected_files):
+                                try:
+                                    xml_name, xml_bytes = process_bytes_list_to_xml_bytes([(fname, fbytes)])
+                                    zf.writestr(xml_name, xml_bytes)
+                                    success_count += 1
+                                except Exception as e:
+                                    errors.append(f"{fname}: {e}")
+                                progress.progress((i + 1) / len(selected_files))
+
+                        if success_count > 0:
+                            st.session_state["mail_zip"] = (zip_buffer.getvalue(), success_count)
+                        if errors:
+                            for err in errors:
+                                st.error(f"Не удалось распознать {err}")
+
+                if "mail_single_xml" in st.session_state:
+                    xml_name, xml_bytes = st.session_state["mail_single_xml"]
+                    st.success(f"Готово: {xml_name}")
+                    st.download_button(
+                        label="Скачать готовый XML",
+                        data=xml_bytes,
+                        file_name=xml_name,
+                        mime="application/xml",
+                        key="dl_mail_single",
+                    )
+
+                if "mail_zip" in st.session_state:
+                    zip_bytes, count = st.session_state["mail_zip"]
+                    st.success(f"Распознано документов: {count}")
+                    st.download_button(
+                        label="Скачать ZIP-архив с XML",
+                        data=zip_bytes,
+                        file_name="upd_xml_from_mail.zip",
+                        mime="application/zip",
+                        key="dl_mail_zip",
+                    )
