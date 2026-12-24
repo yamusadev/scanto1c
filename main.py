@@ -161,4 +161,4 @@ def _party_element(parent: ET.Element, tag: str, party: Party) -> None:
     inn_clean = re.sub(r"\D", "", party.inn or "")
     if len(inn_clean) == 12:
         ET.SubElement(sv, "СвИП", ИННФЛ=inn_clean)
-    else
+    else:
