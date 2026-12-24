@@ -162,3 +162,93 @@ def _party_element(parent: ET.Element, tag: str, party: Party) -> None:
     if len(inn_clean) == 12:
         ET.SubElement(sv, "СвИП", ИННФЛ=inn_clean)
     else:
+        attrs = {"НаимОрг": party.name or "Без названия", "ИННЮЛ": inn_clean}
+        kpp_clean = re.sub(r"\D", "", party.kpp or "")
+        if kpp_clean:
+            attrs["КПП"] = kpp_clean
+        ET.SubElement(sv, "СвЮЛУч", **attrs)
+
+
+def build_upd_xml(doc: PrimaryDocument, output_dir: str = ".") -> str:
+    """Формирует XML-файл УПД в формате ФНС 5.03 (кодировка windows-1251) для загрузки в 1С."""
+    now = datetime.now()
+    date_str = now.strftime("%Y%m%d")
+    time_str = now.strftime("%H.%M.%S")
+    file_id = f"ON_NSCHFDOPPR_2_{uuid.uuid4().hex[:12]}_{date_str}_{uuid.uuid4().hex[:8]}"
+
+    root = ET.Element("Файл", ИдФайл=file_id, ВерсФорм="5.03", ВерсПрог="ScanTo1C")
+
+    doc_date = doc.doc_date or now.strftime("%d.%m.%Y")
+    doc_num = (doc.doc_number or "1").strip()
+    func = doc.function if doc.function in ("СЧФДОП", "ДОП", "СЧФ") else "СЧФДОП"
+
+    dok = ET.SubElement(
+        root,
+        "Документ",
+        КНД="1115131",
+        Функция=func,
+        ВремИнфПр=time_str,
+        ДатаИнфПр=now.strftime("%d.%m.%Y"),
+    )
+
+    sv_sf = ET.SubElement(dok, "СвСчФакт", НомерДок=doc_num, ДатаДок=doc_date)
+    _party_element(sv_sf, "СвПрод", doc.seller)
+    _party_element(sv_sf, "СвПокуп", doc.buyer)
+    ET.SubElement(sv_sf, "ДенИзм", КодОКВ="643", НаимОКВ="Российский рубль")
+
+    tab = ET.SubElement(dok, "ТаблСчФакт")
+    total_no_vat = Decimal("0.00")
+    total_vat = Decimal("0.00")
+    total_with_vat = Decimal("0.00")
+
+    for item in doc.items:
+        no_vat = _to_dec(item.amount_without_vat)
+        vat = _to_dec(item.vat_amount)
+        with_vat = _to_dec(item.amount_with_vat)
+        total_no_vat += no_vat
+        total_vat += vat
+        total_with_vat += with_vat
+
+        vat_rate = (item.vat_rate or "20%").strip()
+        row = ET.SubElement(
+            tab,
+            "СведТов",
+            НомСтр=str(item.row_number),
+            НаимТов=item.name or "Товар/услуга",
+            ОКЕИ_Тов=str(item.okei_code or "796"),
+            НаимЕдИзм=item.unit_name or "шт",
+            КолТов=f"{Decimal(str(item.quantity)):.3f}",
+            ЦенаТов=f"{_to_dec(item.price):.2f}",
+            СтТовБезНДС=f"{no_vat:.2f}",
+            НалСт=vat_rate,
+            СтТовУчНал=f"{with_vat:.2f}",
+        )
+        ET.SubElement(row, "Акциз").append(ET.Element("БезАкциз"))
+        nal_el = ET.SubElement(row, "СумНал")
+        if "без" in vat_rate.lower():
+            b_el = ET.SubElement(nal_el, "БезНДС")
+            b_el.text = "без НДС"
+        else:
+            s_el = ET.SubElement(nal_el, "СумНал")
+            s_el.text = f"{vat:.2f}"
+
+    vsego = ET.SubElement(
+        tab,
+        "ВсегоОпл",
+        СтТовБезНДСВсего=f"{total_no_vat:.2f}",
+        СтТовУчНалВсего=f"{total_with_vat:.2f}",
+    )
+    sum_nal_vsego = ET.SubElement(vsego, "СумНалВсего")
+    sn = ET.SubElement(sum_nal_vsego, "СумНал")
+    sn.text = f"{total_vat:.2f}"
+
+    safe_num = re.sub(r"[^\w\-]", "_", doc_num)
+    filename = f"UPD_{safe_num}_{doc_date.replace('.', '-')}.xml"
+    os.makedirs(output_dir, exist_ok=True)
+    out_path = os.path.join(output_dir, filename)
+
+    xml_bytes = ET.tostring(root, encoding="windows-1251", xml_declaration=True)
+    with open(out_path, "wb") as f:
+        f.write(xml_bytes)
+
+    return out_path
