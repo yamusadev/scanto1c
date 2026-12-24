@@ -42,7 +42,10 @@ class DocumentItem(BaseModel):
     quantity: Decimal = Field(default=Decimal("0"), description="Количество (если не указано, пиши 0)")
     price: Decimal = Field(default=Decimal("0"), description="Цена без НДС (если не указана, пиши 0)")
     amount_without_vat: Decimal = Field(default=Decimal("0"), description="Сумма без НДС")
-    vat_rate: str = Field(default="20%", description="Ставка НДС: 20%, 10%, 5%, 7%, 0% или без НДС")
+    vat_rate: str = Field(
+        default="22%",
+        description="Ставка НДС точно как в документе: 22%, 20%, 10%, 5%, 7%, 0% или без НДС",
+    )
     vat_amount: Decimal = Field(default=Decimal("0"), description="Сумма НДС")
     amount_with_vat: Decimal = Field(default=Decimal("0"), description="Сумма с НДС")
 
@@ -93,7 +96,6 @@ def validate_math(doc: PrimaryDocument) -> None:
     sum_with_vat = Decimal("0.00")
 
     for item in doc.items:
-        # Для услуг без количества/цены (где стоит 0) не ругаемся на умножение
         if item.quantity > 0 and item.price > 0:
             calc_no_vat = (item.quantity * item.price).quantize(Decimal("0.01"))
             if abs(calc_no_vat - item.amount_without_vat) > Decimal("0.05"):
@@ -161,7 +163,8 @@ def recognize_multiple_documents(file_paths: List[str]) -> List[PrimaryDocument]
         "Если количество или цена не указаны (пустая ячейка или прочерк), передавай 0, а не пустую строку. "
         "Дату приводи к формату DD.MM.YYYY. Поле function: СЧФДОП (для УПД со статусом 1), "
         "ДОП (для УПД со статусом 2 / накладной / акта), СЧФ (для счёта-фактуры). "
-        "Ставку НДС пиши как 20%, 10%, 5%, 7%, 0% или без НДС. Поле math_warnings оставь пустым."
+        "Ставку НДС бери СТРОГО из документа (например: 22%, 20%, 10%, 5%, 7%, 0%, без НДС). "
+        "Не меняй 22% на 20%! Поле math_warnings оставь пустым."
     )
     contents.append(prompt)
 
@@ -243,7 +246,7 @@ def build_upd_xml(doc: PrimaryDocument, output_dir: str = ".") -> str:
         total_vat += vat
         total_with_vat += with_vat
 
-        vat_rate = (item.vat_rate or "20%").strip()
+        vat_rate = (item.vat_rate or "22%").strip()
         row = ET.SubElement(
             tab,
             "СведТов",
