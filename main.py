@@ -309,3 +309,65 @@ if __name__ == "__main__":
 
     out_xml = build_upd_xml(document)
     print(f"\nГотово! XML сохранен: {out_xml}")
+    from typing import List
+from pydantic import BaseModel
+from google import genai
+from google.genai import types
+import os
+
+
+class PrimaryDocumentList(BaseModel):
+    documents: List[PrimaryDocument]
+
+
+def recognize_multiple_documents(file_paths: List[str]) -> List[PrimaryDocument]:
+    """
+    Распознаёт ОДИН или НЕСКОЛЬКО первичных документов (УПД, СЧФ, ДОП),
+    даже если они находятся в одном многостраничном PDF или вперемешку на фото.
+    """
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("Не задан GEMINI_API_KEY")
+
+    client = genai.Client(api_key=api_key)
+
+    contents = []
+    for path in file_paths:
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".pdf":
+            mime_type = "application/pdf"
+        elif ext in (".jpg", ".jpeg"):
+            mime_type = "image/jpeg"
+        elif ext == ".png":
+            mime_type = "image/png"
+        else:
+            mime_type = "application/octet-stream"
+
+        with open(path, "rb") as f:
+            file_bytes = f.read()
+
+        contents.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+
+    prompt = (
+        "Ты — профессиональный бухгалтер. Проанализируй переданные файлы/страницы. "
+        "В одном файле (или наборе фото) может быть КАК ОДИН документ, ТАК И НЕСКОЛЬКО "
+        "разных первичных документов (УПД, Счёт-фактура, ТОРГ-12). "
+        "Разделяй их на отдельные документы по смене номера, даты, шапки, продавца или покупателя. "
+        "Для каждого найденного документа извлеки все реквизиты, табличную часть и суммы. "
+        "Если один документ занимает несколько страниц (например, продолжение таблицы на стр. 2), "
+        "ОБЯЗАТЕЛЬНО объедини их в один объект документа."
+    )
+    contents.append(prompt)
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=PrimaryDocumentList,
+            temperature=0.0,
+        ),
+    )
+
+    result = PrimaryDocumentList.model_validate_json(response.text)
+    return result.documents
