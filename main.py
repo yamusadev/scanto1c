@@ -8,7 +8,24 @@ from typing import List, Optional
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _parse_decimal_safe(v) -> Decimal:
+    """Безопасно превращает пустую строку, прочерк или число с запятой в Decimal."""
+    if v is None:
+        return Decimal("0")
+    if isinstance(v, Decimal):
+        return v
+    if isinstance(v, (int, float)):
+        return Decimal(str(v))
+    s = str(v).strip().replace("\u00a0", "").replace(" ", "").replace(",", ".")
+    if not s or s in ("-", "—", "–", "null", "None"):
+        return Decimal("0")
+    try:
+        return Decimal(s)
+    except InvalidOperation:
+        return Decimal("0")
 
 
 class Party(BaseModel):
@@ -22,12 +39,24 @@ class DocumentItem(BaseModel):
     name: str = Field(default="", description="Наименование товара/услуги")
     unit_name: str = Field(default="шт", description="Единица измерения")
     okei_code: str = Field(default="796", description="Код ОКЕИ (например, 796 для шт, 166 для кг, 839 для компл)")
-    quantity: Decimal = Field(default=Decimal("0"), description="Количество")
-    price: Decimal = Field(default=Decimal("0"), description="Цена без НДС")
+    quantity: Decimal = Field(default=Decimal("0"), description="Количество (если не указано, пиши 0)")
+    price: Decimal = Field(default=Decimal("0"), description="Цена без НДС (если не указана, пиши 0)")
     amount_without_vat: Decimal = Field(default=Decimal("0"), description="Сумма без НДС")
     vat_rate: str = Field(default="20%", description="Ставка НДС: 20%, 10%, 5%, 7%, 0% или без НДС")
     vat_amount: Decimal = Field(default=Decimal("0"), description="Сумма НДС")
     amount_with_vat: Decimal = Field(default=Decimal("0"), description="Сумма с НДС")
+
+    @field_validator(
+        "quantity",
+        "price",
+        "amount_without_vat",
+        "vat_amount",
+        "amount_with_vat",
+        mode="before",
+    )
+    @classmethod
+    def clean_decimal_fields(cls, v):
+        return _parse_decimal_safe(v)
 
 
 class PrimaryDocument(BaseModel):
@@ -42,16 +71,18 @@ class PrimaryDocument(BaseModel):
     total_with_vat: Decimal = Field(default=Decimal("0.00"), description="Итого с НДС")
     math_warnings: List[str] = Field(default_factory=list, description="Предупреждения о расхождениях")
 
+    @field_validator("total_without_vat", "total_vat", "total_with_vat", mode="before")
+    @classmethod
+    def clean_total_fields(cls, v):
+        return _parse_decimal_safe(v)
+
 
 class PrimaryDocumentList(BaseModel):
     documents: List[PrimaryDocument]
 
 
 def _to_dec(val) -> Decimal:
-    try:
-        return Decimal(str(val).replace(",", ".").replace(" ", "")).quantize(Decimal("0.01"))
-    except (InvalidOperation, ValueError):
-        return Decimal("0.00")
+    return _parse_decimal_safe(val).quantize(Decimal("0.01"))
 
 
 def validate_math(doc: PrimaryDocument) -> None:
@@ -62,12 +93,14 @@ def validate_math(doc: PrimaryDocument) -> None:
     sum_with_vat = Decimal("0.00")
 
     for item in doc.items:
-        calc_no_vat = (item.quantity * item.price).quantize(Decimal("0.01"))
-        if abs(calc_no_vat - item.amount_without_vat) > Decimal("0.05"):
-            warnings.append(
-                f"Строка {item.row_number} ({item.name}): "
-                f"{item.quantity} × {item.price} = {calc_no_vat}, а в документе указано {item.amount_without_vat}"
-            )
+        # Для услуг без количества/цены (где стоит 0) не ругаемся на умножение
+        if item.quantity > 0 and item.price > 0:
+            calc_no_vat = (item.quantity * item.price).quantize(Decimal("0.01"))
+            if abs(calc_no_vat - item.amount_without_vat) > Decimal("0.05"):
+                warnings.append(
+                    f"Строка {item.row_number} ({item.name}): "
+                    f"{item.quantity} × {item.price} = {calc_no_vat}, а в документе указано {item.amount_without_vat}"
+                )
         calc_with_vat = (item.amount_without_vat + item.vat_amount).quantize(Decimal("0.01"))
         if abs(calc_with_vat - item.amount_with_vat) > Decimal("0.05"):
             warnings.append(
@@ -125,6 +158,7 @@ def recognize_multiple_documents(file_paths: List[str]) -> List[PrimaryDocument]
         "Если один документ занимает несколько страниц (например, продолжение таблицы на стр. 2), "
         "ОБЯЗАТЕЛЬНО объедини их в один объект документа. "
         "Для каждого документа извлеки реквизиты, табличную часть и суммы. "
+        "Если количество или цена не указаны (пустая ячейка или прочерк), передавай 0, а не пустую строку. "
         "Дату приводи к формату DD.MM.YYYY. Поле function: СЧФДОП (для УПД со статусом 1), "
         "ДОП (для УПД со статусом 2 / накладной / акта), СЧФ (для счёта-фактуры). "
         "Ставку НДС пиши как 20%, 10%, 5%, 7%, 0% или без НДС. Поле math_warnings оставь пустым."
@@ -217,7 +251,7 @@ def build_upd_xml(doc: PrimaryDocument, output_dir: str = ".") -> str:
             НаимТов=item.name or "Товар/услуга",
             ОКЕИ_Тов=str(item.okei_code or "796"),
             НаимЕдИзм=item.unit_name or "шт",
-            КолТов=f"{Decimal(str(item.quantity)):.3f}",
+            КолТов=f"{_parse_decimal_safe(item.quantity):.3f}",
             ЦенаТов=f"{_to_dec(item.price):.2f}",
             СтТовБезНДС=f"{no_vat:.2f}",
             НалСт=vat_rate,
